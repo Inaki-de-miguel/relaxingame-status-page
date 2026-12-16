@@ -58,7 +58,8 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 /* Dot */
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--fg-3)); flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--fg-3)) 20%, transparent); }
 .dot.lg { width: 11px; height: 11px; }
-.ok { --c: var(--ok); } .warn { --c: var(--warn); } .down { --c: var(--down); } .maint { --c: var(--maint); }
+.ok { --c: var(--ok); } .warn { --c: var(--warn); } .down { --c: var(--down); } .maint { --c: var(--maint); } .soon { --c: var(--fg-3); }
+.tile.is-soon { color: var(--fg-3); } .tile .tag { margin-left: auto; font: 500 10px var(--font-mono); text-transform: uppercase; letter-spacing: .08em; color: var(--fg-3); border: 1px solid var(--line-2); border-radius: 4px; padding: 1px 5px; }
 @keyframes breathe { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--c, var(--fg-3)) 6%, transparent); } }
 .dot.pulse { animation: breathe 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
@@ -125,6 +126,7 @@ footer { font: 12px var(--font-mono); color: var(--fg-3); display: flex; justify
         <span><i class="dot warn"></i>Degraded</span>
         <span><i class="dot down"></i>Outage</span>
         <span><i class="dot maint"></i>Maintenance</span>
+        <span><i class="dot soon"></i>Soon</span>
       </div>
     </div>
     <div id="board">
@@ -160,6 +162,12 @@ const GROUPS = [
   ["Valorant", ["api-riot", "sync"]],
   ["Brawl Stars", ["bs-api", "bs-sync"]],
 ];
+// Services of games that aren't open yet: shown in grey as "Soon", not monitored, not counted (16/12/2026).
+// When the game opens: remove it from here and uncomment its checks in relaxingame-status/.upptimerc.yml.
+const SOON = {
+  "api-riot": { name: "Riot API", msg: "Valorant isn't open yet. This check starts when it launches." },
+  "sync": { name: "Match sync", msg: "Valorant isn't open yet. This check starts when it launches." },
+};
 // Game maintenance (e.g. Supercell updating Brawl Stars): read from the site, shown in blue, not counted as an outage
 const SITE_STATUS_URL = "https://relaxingame.app/api/site_status.php";
 const GAME_SLUGS = { brawlstars: ["bs-api", "bs-sync"] };
@@ -171,7 +179,7 @@ const NOTES = {};
 const DEGRADED_MAX_MIN = 30;
 /* ───────────────────────────────────── */
 
-const word = { ok: "Operational", warn: "Degraded", down: "Outage", maint: "Maintenance" };
+const word = { ok: "Operational", warn: "Degraded", down: "Outage", maint: "Maintenance", soon: "Soon" };
 const defaultMsg = {
   ok: "Working normally.",
   warn: "Responding slowly or only partly. We're looking into it.",
@@ -216,24 +224,25 @@ function render() {
   if (rest.length) groups[0][1].push(...rest);
   board.innerHTML = groups.filter((g) => g[1].length).map(([title, list]) =>
     `<h3 class="group">${title}</h3><div class="grid">` + list.map((s) =>
-      `<button class="tile" data-slug="${s.slug}" aria-expanded="false" aria-controls="panel">` +
-      `<span class="dot ${s.state}" aria-label="${word[s.state]}"></span>${s.name}</button>`
+      `<button class="tile${s.state === "soon" ? " is-soon" : ""}" data-slug="${s.slug}" aria-expanded="false" aria-controls="panel">` +
+      `<span class="dot ${s.state}" aria-label="${word[s.state]}"></span>${s.name}${s.state === "soon" ? '<span class="tag">Soon</span>' : ""}</button>`
     ).join("") + `</div>`).join("");
 
   // Verdict
+  const live = services.filter((s) => s.state !== "soon");
   const down = services.filter((s) => s.state === "down").length;
   const warn = services.filter((s) => s.state === "warn").length;
   const maint = services.filter((s) => s.state === "maint").length;
-  const ok = services.length - down - warn - maint;
+  const ok = live.length - down - warn - maint;
   const vDot = document.getElementById("verdict-dot");
   vDot.className = "dot lg pulse " + (down ? "down" : warn ? "warn" : "ok");
   document.getElementById("verdict").textContent =
-    down ? (down === services.length ? "Major outage" : "Some services are down")
+    down ? (down === live.length ? "Major outage" : "Some services are down")
     : warn ? "Some services are degraded"
     : maint ? "Brawl Stars is in maintenance"
     : "All systems operational";
   if (!down && !warn && maint) vDot.className = "dot lg pulse maint";
-  document.getElementById("sub").textContent = `${ok} of ${services.length} operational` + (maint ? ` · ${maint} in maintenance` : "") + " · checked every 5 minutes";
+  document.getElementById("sub").textContent = `${ok} of ${live.length} operational` + (maint ? ` · ${maint} in maintenance` : "") + " · checked every 5 minutes";
   document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
   // Keep the open panel open after a refresh
@@ -245,6 +254,10 @@ function render() {
 }
 
 function show(s) {
+  if (s.state === "soon") {
+    inner.innerHTML = `<span class="state soon">Soon</span><p class="msg">${s.note}</p>`;
+    return;
+  }
   const days = last30(s.daily);
   inner.innerHTML = `
     <span class="state ${s.state}">${word[s.state]}</span>
@@ -320,6 +333,8 @@ async function load() {
         time: x.timeMonth ?? x.time,
         daily: x.dailyMinutesDown,
       }))
+      .filter((x) => !SOON[x.slug])
+      .concat(Object.entries(SOON).map(([slug, x]) => ({ slug, name: x.name, state: "soon", note: x.msg })))
       .sort((a, b) => (order.indexOf(a.slug) + 1 || 99) - (order.indexOf(b.slug) + 1 || 99));
     // Game maintenance: those services show in blue with their message (if the site can't be read, nothing changes)
     try {
