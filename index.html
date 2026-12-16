@@ -26,6 +26,7 @@
   --ok: #34d399;
   --warn: #fbbf24;
   --down: #ff4655;
+  --maint: #4ea3ff;
   --empty: rgba(255,255,255,.07);
   --font-display: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
   --font-body: "Inter", "Segoe UI", system-ui, sans-serif;
@@ -57,7 +58,7 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 /* Dot */
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--fg-3)); flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--fg-3)) 20%, transparent); }
 .dot.lg { width: 11px; height: 11px; }
-.ok { --c: var(--ok); } .warn { --c: var(--warn); } .down { --c: var(--down); }
+.ok { --c: var(--ok); } .warn { --c: var(--warn); } .down { --c: var(--down); } .maint { --c: var(--maint); }
 @keyframes breathe { 50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--c, var(--fg-3)) 6%, transparent); } }
 .dot.pulse { animation: breathe 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .dot.pulse { animation: none; } }
@@ -75,6 +76,8 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .legend { display: flex; gap: 14px; font: 11px var(--font-mono); color: var(--fg-3); flex-wrap: wrap; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
 .legend .dot { width: 6px; height: 6px; box-shadow: none; }
+.group { margin: 18px 0 8px; font: 500 11px var(--font-mono); color: var(--fg-3); text-transform: uppercase; letter-spacing: .1em; }
+.group:first-child { margin-top: 0; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 8px; }
 .tile { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--r); font-size: 14px; transition: border-color .15s, background .15s; }
 .tile:hover { border-color: var(--line-2); }
@@ -121,12 +124,13 @@ footer { font: 12px var(--font-mono); color: var(--fg-3); display: flex; justify
         <span><i class="dot ok"></i>Operational</span>
         <span><i class="dot warn"></i>Degraded</span>
         <span><i class="dot down"></i>Outage</span>
+        <span><i class="dot maint"></i>Maintenance</span>
       </div>
     </div>
-    <div class="grid" id="grid">
-      <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
-      <div class="detail" id="panel"><div><div class="inner" id="inner"></div></div></div>
+    <div id="board">
+      <div class="grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
     </div>
+    <div class="detail" id="panel" hidden><div><div class="inner" id="inner"></div></div></div>
   </section>
 
   <footer><span>© RelaxInGame Studio</span><span id="updated"></span></footer>
@@ -144,10 +148,22 @@ const NAMES = {
   "login": "Sign in",
   "estadisticas": "Stats API",
   "base-de-datos": "Database",
-  "sync": "Match sync",
-  "api-riot": "Riot API",
   "ai-coach": "AI Coach",
+  "api-riot": "Riot API",
+  "sync": "Match sync",
+  "bs-api": "Supercell API",
+  "bs-sync": "Battle collector",
 };
+// Groups on the page, by slug (16/12/2026). Anything not listed goes to "General".
+const GROUPS = [
+  ["General", ["web", "login", "estadisticas", "base-de-datos", "ai-coach"]],
+  ["Valorant", ["api-riot", "sync"]],
+  ["Brawl Stars", ["bs-api", "bs-sync"]],
+];
+// Game maintenance (e.g. Supercell updating Brawl Stars): read from the site, shown in blue, not counted as an outage
+const SITE_STATUS_URL = "https://relaxingame.app/api/site_status.php";
+const GAME_SLUGS = { brawlstars: ["bs-api", "bs-sync"] };
+const MAINT_MSG = { brawlstars: "Supercell is updating Brawl Stars. Player profiles can't refresh until it's back; this is not an outage on our side." };
 // Optional custom message per service while something is happening.
 // Example: "ai-coach": "Temporarily unavailable while we rotate API keys."
 const NOTES = {};
@@ -155,15 +171,16 @@ const NOTES = {};
 const DEGRADED_MAX_MIN = 30;
 /* ───────────────────────────────────── */
 
-const word = { ok: "Operational", warn: "Degraded", down: "Outage" };
+const word = { ok: "Operational", warn: "Degraded", down: "Outage", maint: "Maintenance" };
 const defaultMsg = {
   ok: "Working normally.",
   warn: "Responding slowly or only partly. We're looking into it.",
   down: "Not responding right now. We're working on it.",
+  maint: "In maintenance.",
 };
 const toState = (s) => (s === "up" ? "ok" : s === "degraded" ? "warn" : "down");
 
-const grid = document.getElementById("grid");
+const board = document.getElementById("board");
 const panel = document.getElementById("panel");
 const inner = document.getElementById("inner");
 let services = [];
@@ -191,31 +208,38 @@ function last30(dailyMinutesDown) {
 }
 
 function render() {
-  // Tiles
-  grid.querySelectorAll(".tile, .skeleton").forEach((el) => el.remove());
-  const html = services.map((s, i) =>
-    `<button class="tile" data-i="${i}" aria-expanded="false" aria-controls="panel">` +
-    `<span class="dot ${s.state}" aria-label="${word[s.state]}"></span>${s.name}</button>`
-  ).join("");
-  grid.insertAdjacentHTML("afterbegin", html);
+  board.after(panel);   // the open panel lives inside a group; take it out before redrawing
+  // Tiles, by group
+  const groups = GROUPS.map(([title, slugs]) => [title, services.filter((s) => slugs.includes(s.slug))]);
+  const known = GROUPS.flatMap((g) => g[1]);
+  const rest = services.filter((s) => !known.includes(s.slug));
+  if (rest.length) groups[0][1].push(...rest);
+  board.innerHTML = groups.filter((g) => g[1].length).map(([title, list]) =>
+    `<h3 class="group">${title}</h3><div class="grid">` + list.map((s) =>
+      `<button class="tile" data-slug="${s.slug}" aria-expanded="false" aria-controls="panel">` +
+      `<span class="dot ${s.state}" aria-label="${word[s.state]}"></span>${s.name}</button>`
+    ).join("") + `</div>`).join("");
 
   // Verdict
   const down = services.filter((s) => s.state === "down").length;
   const warn = services.filter((s) => s.state === "warn").length;
-  const ok = services.length - down - warn;
+  const maint = services.filter((s) => s.state === "maint").length;
+  const ok = services.length - down - warn - maint;
   const vDot = document.getElementById("verdict-dot");
   vDot.className = "dot lg pulse " + (down ? "down" : warn ? "warn" : "ok");
   document.getElementById("verdict").textContent =
     down ? (down === services.length ? "Major outage" : "Some services are down")
     : warn ? "Some services are degraded"
+    : maint ? "Brawl Stars is in maintenance"
     : "All systems operational";
-  document.getElementById("sub").textContent = `${ok} of ${services.length} operational · checked every 5 minutes`;
+  if (!down && !warn && maint) vDot.className = "dot lg pulse maint";
+  document.getElementById("sub").textContent = `${ok} of ${services.length} operational` + (maint ? ` · ${maint} in maintenance` : "") + " · checked every 5 minutes";
   document.getElementById("updated").textContent = "Updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
   // Keep the open panel open after a refresh
   if (openSlug) {
-    const i = services.findIndex((s) => s.slug === openSlug);
-    if (i >= 0) select(grid.querySelector(`.tile[data-i="${i}"]`), true);
+    const t = board.querySelector(`.tile[data-slug="${openSlug}"]`);
+    if (t) select(t, true);
     else close();
   }
 }
@@ -224,7 +248,7 @@ function show(s) {
   const days = last30(s.daily);
   inner.innerHTML = `
     <span class="state ${s.state}">${word[s.state]}</span>
-    <p class="msg">${NOTES[s.slug] || defaultMsg[s.state]}</p>
+    <p class="msg">${s.note || NOTES[s.slug] || defaultMsg[s.state]}</p>
     <div class="strip" aria-label="Last 30 days">${days.map((d) =>
       `<i class="${d.cls}" title="${d.label} · ${d.cls === "none" ? "No data" : d.mins ? d.mins + " min down" : "No downtime"}"></i>`
     ).join("")}</div>
@@ -234,20 +258,22 @@ function show(s) {
 
 // Put the panel right after the last tile of the clicked tile's row
 function place(btn) {
+  const grid = btn.parentElement;
   const tiles = [...grid.querySelectorAll(".tile")];
   const lastInRow = tiles.filter((t) => t.offsetTop === btn.offsetTop).pop();
+  panel.hidden = false;
   if (lastInRow && lastInRow.nextElementSibling !== panel) lastInRow.after(panel);
 }
 
 function close() {
   openSlug = null;
-  grid.querySelectorAll(".tile").forEach((x) => x.setAttribute("aria-expanded", "false"));
+  board.querySelectorAll(".tile").forEach((x) => x.setAttribute("aria-expanded", "false"));
   panel.classList.remove("open");
 }
 
 function select(btn, keepOpen) {
-  const s = services[btn.dataset.i];
-  grid.querySelectorAll(".tile").forEach((x) => x.setAttribute("aria-expanded", "false"));
+  const s = services.find((x) => x.slug === btn.dataset.slug);
+  board.querySelectorAll(".tile").forEach((x) => x.setAttribute("aria-expanded", "false"));
   btn.setAttribute("aria-expanded", "true");
   openSlug = s.slug;
   if (!keepOpen) {
@@ -263,7 +289,7 @@ function select(btn, keepOpen) {
   panel.classList.add("open");
 }
 
-grid.addEventListener("click", (e) => {
+board.addEventListener("click", (e) => {
   const b = e.target.closest(".tile");
   if (!b) return;
   if (b.getAttribute("aria-expanded") === "true") close();
@@ -274,7 +300,7 @@ let resizeT;
 window.addEventListener("resize", () => {
   clearTimeout(resizeT);
   resizeT = setTimeout(() => {
-    const cur = grid.querySelector('.tile[aria-expanded="true"]');
+    const cur = board.querySelector('.tile[aria-expanded="true"]');
     if (cur) place(cur);
   }, 100);
 });
@@ -295,6 +321,14 @@ async function load() {
         daily: x.dailyMinutesDown,
       }))
       .sort((a, b) => (order.indexOf(a.slug) + 1 || 99) - (order.indexOf(b.slug) + 1 || 99));
+    // Game maintenance: those services show in blue with their message (if the site can't be read, nothing changes)
+    try {
+      const st = await (await fetch(SITE_STATUS_URL + "?game=brawlstars", { cache: "no-store" })).json();
+      for (const [game, g] of Object.entries((st && st.games) || {})) {
+        if (!g || !g.maintenance) continue;
+        services.forEach((x) => { if ((GAME_SLUGS[game] || []).includes(x.slug) && x.state !== "down") { x.state = "maint"; x.note = MAINT_MSG[game]; } });
+      }
+    } catch (e) { /* the site is unreachable: show Upptime's view only */ }
     render();
   } catch (err) {
     if (!services.length) {
