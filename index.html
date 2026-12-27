@@ -103,6 +103,21 @@ button:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outlin
 .kv { display: flex; gap: 22px; flex-wrap: wrap; font: 12px var(--font-mono); color: var(--fg-3); }
 .kv b { color: var(--fg); font-weight: 500; font-variant-numeric: tabular-nums; }
 
+/* Incidents (27/12/2026): GitHub issues of relaxingame-status with the label "incident" or "maintenance" */
+.inc + .inc { border-top: 1px solid var(--line); margin-top: 18px; padding-top: 18px; }
+.inc-h { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.inc-h h3 { margin: 0; font: 600 16px var(--font-display); letter-spacing: -.01em; }
+.badge { font: 500 10.5px var(--font-mono); text-transform: uppercase; letter-spacing: .08em; color: var(--c); border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); border-radius: 4px; padding: 2px 7px; white-space: nowrap; }
+.inc-meta { margin-top: 4px; font: 12px var(--font-mono); color: var(--fg-3); }
+.inc-body { margin-top: 12px; font-size: 14px; color: var(--fg-2); max-width: 66ch; }
+.inc-body p { margin: 0 0 10px; } .inc-body p:last-child { margin-bottom: 0; }
+.inc-body b { color: var(--fg); font-weight: 600; }
+.inc-body code { font: 12.5px var(--font-mono); background: var(--raise); padding: 1px 5px; border-radius: 4px; }
+.upds { margin-top: 14px; display: grid; gap: 12px; border-left: 1px solid var(--line-2); padding-left: 14px; }
+.upds .when { font: 11.5px var(--font-mono); color: var(--fg-3); margin-bottom: 2px; }
+.inc-empty { margin: 0; font-size: 14px; color: var(--fg-2); }
+.inc-more { margin-top: 18px; font: 12px var(--font-mono); }
+
 footer { font: 12px var(--font-mono); color: var(--fg-3); display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 </style>
 </head>
@@ -133,6 +148,12 @@ footer { font: 12px var(--font-mono); color: var(--fg-3); display: flex; justify
       <div class="grid"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>
     </div>
     <div class="detail" id="panel" hidden><div><div class="inner" id="inner"></div></div></div>
+  </section>
+
+  <section class="frame" aria-labelledby="h-inc">
+    <div class="head"><h2 id="h-inc">Incidents</h2><div class="legend">Last 30 days · times in UTC</div></div>
+    <div id="incidents"><p class="inc-empty">Loading…</p></div>
+    <div class="inc-more"><a href="https://github.com/Inaki-de-miguel/relaxingame-status/issues?q=label%3Aincident" rel="noopener">All past incidents →</a></div>
   </section>
 
   <footer><span>© RelaxInGame Studio</span><span id="updated"></span></footer>
@@ -355,6 +376,95 @@ async function load() {
 
 load();
 setInterval(load, 5 * 60 * 1000);
+
+/* ───────────── Incidents (27/12/2026) ─────────────
+   Each incident is an issue in relaxingame-status with the label "incident" (template "Incident report")
+   or "maintenance" (Upptime's "Maintenance Event", with start/end in a comment). Each update is a comment.
+   Only issues and comments written by the repo's owner/members are shown (anyone can comment on a public repo).
+   Open = ongoing, closed = resolved. Shown: open ones + those of the last 30 days. */
+const ISSUES_API = "https://api.github.com/repos/Inaki-de-miguel/relaxingame-status/issues?state=all&per_page=40&sort=created&direction=desc";
+const TRUSTED = ["OWNER", "MEMBER", "COLLABORATOR"];
+const INC_DAYS = 30;
+const incBox = document.getElementById("incidents");
+
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// Small, safe Markdown: **bold**, `code`, [text](https://…), paragraphs and line breaks. Everything else is plain text.
+function md(src) {
+  const clean = String(src || "").replace(/<!--[\s\S]*?-->/g, "").replace(/\r/g, "").replace(/^\s*-{3,}\s*$/gm, "").trim();
+  if (!clean) return "";
+  return clean.split(/\n{2,}/).map((p) => "<p>" + esc(p.trim())
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>")
+    .replace(/\[([^\]]+)\]\((https:\/\/[^\s)]+)\)/g, '<a href="$2" rel="noopener">$1</a>')
+    .replace(/\n/g, "<br>") + "</p>").join("");
+}
+const utc = (iso) => {
+  const d = new Date(iso);
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" }) + " " +
+    d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" }) + " UTC";
+};
+const maintWindow = (body) => {
+  const m = /start:\s*(\S+)[\s\S]*?end:\s*(\S+)/.exec(String(body || ""));
+  return m ? { start: m[1], end: m[2] } : null;
+};
+
+async function cachedJson(url, maxAgeMs) {
+  const key = "rig_st_" + url;
+  try { const c = JSON.parse(sessionStorage.getItem(key) || "null"); if (c && Date.now() - c.at < maxAgeMs) return c.data; } catch (e) {}
+  const r = await fetch(url, { headers: { Accept: "application/vnd.github+json" } });
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const data = await r.json();
+  try { sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), data })); } catch (e) {}
+  return data;
+}
+
+async function loadIncidents() {
+  try {
+    const all = await cachedJson(ISSUES_API, 4 * 60 * 1000);   // GitHub allows 60 calls/hour per visitor without a key
+    const since = Date.now() - INC_DAYS * 86400000;
+    const list = all.filter((i) => !i.pull_request && TRUSTED.includes(i.author_association))
+      .map((i) => ({ ...i, kind: (i.labels || []).some((l) => l.name === "maintenance") ? "maint" : (i.labels || []).some((l) => l.name === "incident") ? "inc" : null }))
+      .filter((i) => i.kind)
+      .filter((i) => {
+        if (i.state === "open") return true;
+        if (i.kind === "maint") { const w = maintWindow(i.body); if (w && Date.parse(w.end) > Date.now()) return true; }
+        return Date.parse(i.closed_at || i.created_at) > since;
+      })
+      .sort((a, b) => (a.state === b.state ? Date.parse(b.created_at) - Date.parse(a.created_at) : a.state === "open" ? -1 : 1))
+      .slice(0, 6);
+    if (!list.length) { incBox.innerHTML = '<p class="inc-empty">No incidents in the last 30 days.</p>'; return; }
+    const comments = await Promise.all(list.map((i) => i.comments ? cachedJson(i.comments_url, 4 * 60 * 1000).catch(() => []) : []));
+    incBox.innerHTML = list.map((i, n) => {
+      let cls, label, when;
+      if (i.kind === "maint") {
+        const w = maintWindow(i.body), now = Date.now();
+        const st = w ? Date.parse(w.start) : NaN, en = w ? Date.parse(w.end) : NaN;
+        if (i.state === "closed" || (en && now > en)) { cls = "ok"; label = "Completed"; }
+        else if (st && now >= st) { cls = "maint"; label = "In progress"; }
+        else { cls = "maint"; label = "Scheduled"; }
+        when = w ? utc(w.start) + " – " + utc(w.end) : utc(i.created_at);
+      } else {
+        cls = i.state === "open" ? "warn" : "ok";
+        label = i.state === "open" ? "Ongoing" : "Resolved";
+        when = utc(i.created_at) + (i.state === "closed" && i.closed_at ? " → " + utc(i.closed_at) : "");
+      }
+      const svc = (i.labels || []).map((l) => NAMES[l.name]).filter(Boolean);
+      const ups = (comments[n] || []).filter((c) => TRUSTED.includes(c.author_association))
+        .map((c) => `<div><div class="when">${utc(c.created_at)}</div><div class="inc-body" style="margin-top:0">${md(c.body)}</div></div>`).reverse();
+      return `<article class="inc">
+        <div class="inc-h"><h3>${esc(i.title)}</h3><span class="badge ${cls}">${label}</span></div>
+        <div class="inc-meta">${svc.length ? esc(svc.join(" · ")) + " · " : ""}${when}</div>
+        <div class="inc-body">${md(i.body)}</div>
+        ${ups.length ? `<div class="upds">${ups.join("")}</div>` : ""}
+      </article>`;
+    }).join("");
+  } catch (e) {
+    incBox.innerHTML = '<p class="inc-empty">Incidents couldn\'t be loaded right now. <a href="https://github.com/Inaki-de-miguel/relaxingame-status/issues?q=label%3Aincident" rel="noopener">See them on GitHub →</a></p>';
+  }
+}
+loadIncidents();
+setInterval(loadIncidents, 5 * 60 * 1000);
+
 </script>
 </body>
 </html>
